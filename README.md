@@ -69,3 +69,7 @@ For best results, keep configurations compact and use short filenames to stay sa
 ## Author
 
 Created by Stefan Tippl.
+
+## License
+
+[CC BY-NC 4.0](LICENSE) – sharing and adapting allowed with attribution, no commercial use.
