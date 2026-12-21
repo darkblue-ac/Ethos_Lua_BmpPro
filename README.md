@@ -12,7 +12,7 @@ The widget evaluates a list of rules from top to bottom. The first rule whose co
 - Supports flight mode conditions
 - Supports switch-based activation, including inversion and logical combinations
 - Fallback image support
-- Built-in widget information and storage usage display
+- Up to 20 rules, settings stored in a file per model
 - Available in German and English
 
 ## Compatibility
@@ -26,9 +26,11 @@ The widget evaluates a list of rules from top to bottom. The first rule whose co
    - `/scripts/BmpPro/main.lua`
 2. Copy the button mask images from the repository's [bitmaps](bitmaps/) folder to:
    - `/scripts/BmpPro/bitmaps/`
-3. Place your own bitmap files in:
+3. Copy the folder [BmpProModelle](BmpProModelle/) to:
+   - `/scripts/BmpProModelle/`
+4. Place your own bitmap files in:
    - `/bitmaps/BmpPro/`
-4. Add the widget in ETHOS and configure your rules.
+5. Add the widget in ETHOS and configure your rules.
 
 ## Image format
 
@@ -49,22 +51,32 @@ Rules are checked from top to bottom, and the first match wins.
 
 Note: ETHOS only reports the currently active flight mode to the widget. To make all available flight modes appear in the configuration list, you must activate each flight mode once on the radio before opening the widget configuration.
 
-## Storage limit and sizing
+## Where the settings are stored
 
-ETHOS widgets have a very small storage budget. Measured on a Tandem XE with ETHOS 1.6.6, the space for this widget is around 210 characters, which must hold all bitmap file names, flight modes, and switch settings together. The `.bmp` extension is not stored.
+Since version 1.1.0 the settings are stored in a file on the SD card, one per widget:
 
-Because of that:
+- `/scripts/BmpProModelle/<model>.lua`
+- further BMP Pro widgets in the same model: `<model>_2.lua`, `<model>_3.lua`, ...
+- `.bak.lua` is a second copy that is used if the file itself is damaged
 
-- Keep bitmap file names short and descriptive, for example `thermal.bmp` instead of a long path-like name.
-- If the configuration becomes too large, the last rules are silently dropped when saving.
-- The widget shows the current storage usage in its information screen. Switches are stored as text and counted exactly. If it displays `!`, the current setup no longer fits within the available storage.
+The ETHOS widget storage, which only holds around 210 characters, now contains just the file name. Long image names and many rules are no longer a problem.
+
+- **Backup:** copy `/scripts/BmpProModelle/` together with your models. The model file alone does not contain the settings. If the file is missing, the widget shows its name.
+- **Copied or renamed models** get their own file automatically. Files of deleted or renamed models remain and can be deleted by hand.
+- **Not writable:** if the file cannot be written, the widget information shows `!` and the settings go into the widget storage as before, with its size limit and at most 10 rules.
 - A rule marked with `!` in its header has a stored switch that no longer exists. It stays inactive until you select the switch again.
 
-For best results, keep configurations compact and use short filenames to stay safely within the available storage budget.
+### Updating from 1.0.x
+
+Replace `/scripts/BmpPro/`. Each model's settings are moved to a file the first time the model is loaded. Version 1.0.x cannot read the new format, so back up your models first if you might want to go back.
 
 ## Repository
 
 - GitHub: https://github.com/darkblue-ac/Ethos_Lua_BmpPro
+
+## Development
+
+`python3 test/bmppro_test.py` runs the widget in Lua 5.4 against a mock of the ETHOS API. It needs the Python package `lupa`.
 
 ## Author
 

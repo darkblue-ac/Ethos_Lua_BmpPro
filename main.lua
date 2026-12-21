@@ -25,35 +25,28 @@
 -- Nein steht.
 --
 -- NUR FUER ETHOS: verwendet ausschliesslich APIs aus der offiziellen
--- Ethos-Lua-Referenz (system.*, model.*, form.*, lcd.*, storage.*).
+-- Ethos-Lua-Referenz (system.*, model.*, form.*, lcd.*, storage.*) sowie io und os.
 -- Nicht kompatibel mit OpenTX/EdgeTX.
 --
 -- INSTALLATION
 --   Lua-Datei      /scripts/BmpPro/main.lua
 --   Button-Icons   /scripts/BmpPro/bitmaps/   (mask_*.png mitkopieren)
 --   Eigene Bilder  /bitmaps/BmpPro/
+--   Einstellungen  /scripts/BmpProModelle/   (schreibt das Widget selbst)
 --
 -- ------------------------------------------------------------
--- ZWEI EIGENHEITEN VON ETHOS BESTIMMEN DEN AUFBAU
+-- WARUM DIE EINSTELLUNGEN IN EINER DATEI LIEGEN
 --
--- 1. DER SPEICHER IST EINE LISTE, KEIN WOERTERBUCH.
---    Der Schluesselname bei storage.read/write wird ignoriert - es
---    zaehlt allein die Reihenfolge der Aufrufe. Bestaetigt von FrSky
---    in ETHOS-Feedback-Community #2033, in 1.6.2 unveraendert (#5495).
---    write() und read() muessen deshalb immer gleich viele Werte in
---    gleicher Reihenfolge verarbeiten. Wie das hier geloest ist,
---    steht im Abschnitt "Persistenz".
+-- Der Widget-Speicher von Ethos (storage.*) fasst nur rund 210 Zeichen
+-- und ist eine Liste, kein Woerterbuch: Der Schluesselname wird
+-- ignoriert, es zaehlt allein die Reihenfolge der Aufrufe (FrSky,
+-- ETHOS-Feedback-Community #2033, #5462, #5495). Was nicht mehr
+-- hineinpasst, geht still verloren.
 --
--- 2. DER SPEICHER IST SEHR KLEIN.
---    Gemessen mit einem eigenen Test-Widget auf einer Tandem XE, Ethos 1.6.6:
---      - 218 Zeichen in 15 Werten kamen vollstaendig an, beim 16. Wert
---        (233 Zeichen) gingen die zuletzt geschriebenen still verloren.
---      - Ein einzelner Wert mit 120 Zeichen kam an, mit 190 nicht mehr.
---    Deshalb ist das Speicherformat auf jedes Zeichen optimiert, nur
---    Text, ein kurzer Wert je Regel - und kurze Bilddateinamen sind
---    wichtig. Der Verbrauch steht in der Konfiguration unter
---    "Widget-Informationen". Siehe auch
---    https://github.com/FrSkyRC/ETHOS-Feedback-Community/issues/5462
+-- Seit 1.1.0 steht dort deshalb nur noch der Name einer Datei. Die
+-- Einstellungen selbst liegen in /scripts/BmpProModelle/, neben dem
+-- Widget-Ordner, damit ein Update sie nicht anfasst. Siehe Abschnitt
+-- "Persistenz".
 --
 -- Dazu kommt: Ethos kann nicht alle Flugphasen im Voraus nennen, nur
 -- die gerade aktive. Sie werden daher zur Laufzeit eingesammelt -
@@ -61,41 +54,29 @@
 -- ============================================================
 
 local MAX_FM    = 20   -- maximale Anzahl Flugphasen, die geprüft werden
-local MAX_RULES = 10   -- maximale Anzahl Regeln (nicht erhoehen: Storage-Limit!)
+local MAX_RULES = 20   -- maximale Anzahl Regeln
 local BMP_PATH  = "/bitmaps/BmpPro"
+local DATA_DIR  = "/scripts/BmpProModelle/"   -- eine Datei je Widget, <Modell>.lua
 
 -- Widget-Metadaten (fuer den Info-Bereich in der Konfiguration)
-local SCRIPT_VERSION = "1.0.2"
+local SCRIPT_VERSION = "1.1.0"
 local SCRIPT_AUTHOR  = "Stefan Tippl"
 local GITHUB_REPO    = "darkblue-ac/Ethos_Lua_BmpPro"
 
 -- Einrueckung der aufgeklappten Detailzeilen
 local INDENT    = "       "
 
--- ------------------------------------------------------------
--- Storage (Details im Abschnitt "Persistenz")
---
--- Ethos ignoriert den Schluesselnamen und arbeitet ueber die
--- REIHENFOLGE der Aufrufe. Geschrieben wird deshalb:
---
---   Wert 1        Basis  "8;<regelzahl>;<fallbackbild>"
---   Wert 2..N+1   die N Regeln, je ein Wert, Schalter als Text darin
---
--- Die Regelzahl steht in Wert 1. read() weiss dadurch vor jedem
--- Lesevorgang genau, wie viele Werte noch kommen.
--- ------------------------------------------------------------
-local CFG_VERSION = 8     -- Version der Speicherstruktur, steht in Wert 1. Bei jeder Aenderung am Format erhoehen und das alte Format in read() weiter lesen.
-local SEP_REC     = ";"   -- Trenner im Basisdatensatz
-local SEP_FLD     = "|"   -- Trenner innerhalb eines Regelsatzes
+-- Formate im Widget-Speicher (Details im Abschnitt "Persistenz").
+-- Format 9 ist nur noch der Verweis auf die Datei; 7 und 8 enthielten
+-- die Einstellungen selbst und werden weiter gelesen.
+local FMT_FILE         = 9
+local FMT_STORAGE      = 8
+local FMT_STORAGE_OLD  = 7
+local MAX_RULES_STORAGE = 10    -- mehr Regeln gab es in Format 7 und 8 nicht
+local SEP_REC          = ";"    -- Trenner im Basisdatensatz
+local SEP_FLD          = "|"    -- Trenner innerhalb eines Regelsatzes
 
--- Zeichenbudget fuer die Anzeige "Speicher x / y".
---
--- Nachweislich angekommen sind 218 Zeichen in 15 Werten. BMP Pro
--- schreibt hoechstens 11 Werte; kostet jeder Wert intern etwas, bleibt
--- dadurch eher mehr Platz. 210 laesst einen kleinen Puffer. Seit die
--- Schalter als Text gespeichert werden, ist die Zaehlung exakt - vorher
--- belegten die Schalterobjekte Platz, den niemand sah.
-local STORAGE_BUDGET = 210
+local FILE_VERSION = 1          -- Version des Dateiaufbaus (Feld "v")
 
 -- ------------------------------------------------------------
 -- Sprache / Uebersetzungen
@@ -122,7 +103,10 @@ local T = {
         infoRepo     = "GitHub",
         infoVersion  = "Version",
         infoAuthor   = "Autor",
-        infoStorage  = "Speicher (Zeichen)",
+        infoFile     = "Einstellungen",
+        fileNone     = "(noch keine Datei)",
+        fileFailed   = "!  Datei nicht schreibbar",
+        fileMissing  = "Datei fehlt:",
         helpLine     = "Hilfe",
         helpTitle    = "Hilfe",
         ok           = "OK",
@@ -135,17 +119,11 @@ Regeln werden von OBEN nach UNTEN geprueft. Die erste Regel, deren \z
 Bedingungen erfuellt sind, bestimmt das angezeigte Bild. Regeln ohne \z
 Bild werden uebersprungen. Passt keine Regel, wird das Standard-Bild \z
 (Fallback) angezeigt.\n\n\z
-SPEICHERPLATZ - WICHTIG:\n\z
-Ethos gibt jedem Widget nur rund 210 Zeichen. Da muessen ALLE \z
-Bilddateinamen, Flugphasen und Schalter zusammen hineinpassen. Bei \z
-10 Regeln bleiben pro Regel etwa 19 Zeichen, davon gehen einige \z
-fuer Flugphasen, Schalter und Trennzeichen ab. Die Endung .bmp \z
-wird nicht mitgespeichert.\n\n\z
-Halte die Dateinamen deshalb kurz: \"LkwFahr.bmp\" statt \z
-\"LKW_Scania_Fahrmodus_1.bmp\". Sonst gehen beim Speichern still \z
-die letzten Regeln verloren.\n\n\z
-Der aktuelle Verbrauch steht unter Widget-Informationen. Erscheint \z
-dort ein \"!\", passt es nicht mehr.\n\n\z
+EINSTELLUNGEN:\n\z
+Sie liegen als Datei unter\n%s\n\z
+Fuer eine Sicherung diesen Ordner zusammen mit den Modellen kopieren. \z
+Der Dateiname steht unter Widget-Informationen. Ein kopiertes oder \z
+umbenanntes Modell bekommt automatisch eine eigene Datei.\n\n\z
 BILDER:\n\z
 BMP als 16 Bit RGB565 - zeichnet schneller als PNG. Am besten genau \z
 in Widget-Groesse anlegen: Das spart Speicher und Rechenzeit. Solange \z
@@ -171,7 +149,10 @@ kein Bild gewaehlt ist, zeigt das Widget seine Groesse in Pixeln an.",
         infoRepo     = "GitHub",
         infoVersion  = "Version",
         infoAuthor   = "Author",
-        infoStorage  = "Storage (chars)",
+        infoFile     = "Settings",
+        fileNone     = "(no file yet)",
+        fileFailed   = "!  Cannot write file",
+        fileMissing  = "File missing:",
         helpLine     = "Help",
         helpTitle    = "Help",
         ok           = "OK",
@@ -184,17 +165,11 @@ Rules are checked from TOP to BOTTOM. The first rule whose conditions \z
 are met determines the displayed image. If no rule matches, the \z
 default image (fallback) is shown. Rules without an image are \z
 skipped.\n\n\z
-STORAGE - IMPORTANT:\n\z
-Ethos gives each widget only about 210 characters. ALL image file \z
-names, flight modes and switches must fit in there together. With 10 \z
-rules that leaves roughly 19 characters per rule, some of which go to \z
-flight modes, switches and separators. The .bmp extension is not \z
-stored.\n\n\z
-So keep file names short: \"thermal.bmp\" instead of \z
-\"glider_phase_thermal.bmp\". Otherwise the last rules are \z
-silently lost when saving.\n\n\z
-Current usage is shown under Widget information. A \"!\" there means \z
-it no longer fits.\n\n\z
+SETTINGS:\n\z
+They are stored as a file in\n%s\n\z
+For a backup, copy this folder together with your models. The file \z
+name is shown under Widget information. A copied or renamed model \z
+automatically gets its own file.\n\n\z
 IMAGES:\n\z
 BMP as 16-bit RGB565 - draws faster than PNG. Ideally make images \z
 exactly the widget size: this saves memory and drawing time. As long \z
@@ -493,6 +468,11 @@ local function create()
         activeBmp       = nil,  -- Bitmap-Objekt, das paint() gerade zeichnet
         refreshUntil    = 0,    -- bis zu diesem os.clock() in jedem wakeup() neu zeichnen
         loaded          = false,-- true, sobald read() gelaufen ist
+        id              = nil,  -- Dateiname ohne ".lua" in DATA_DIR
+        fileModel       = nil,  -- Modellname, der in der Datei steht
+        filePath        = nil,  -- Modelldatei, die in der Datei steht
+        fileState       = nil,  -- nil = in Ordnung, "missing" oder "failed"
+        checkFile       = false,-- true: wakeup() prueft einmalig, siehe checkDataFile
         everConfigured  = false,-- true, sobald der Nutzer etwas geaendert hat
     }
 end
@@ -507,19 +487,17 @@ end
 
 -- Vorab-Deklarationen:
 --   configure     ruft sich nach strukturellen Aenderungen selbst auf
---   storageUsage  wird erst unter "Persistenz" definiert, aber schon
---                 in der Konfiguration zur Anzeige gebraucht
+--   changed       wird erst unter "Persistenz" definiert, aber schon
+--                 in der Konfiguration gebraucht
 local configure
-local storageUsage
+local changed
 
 -- configure(widget)
 -- Baut das Konfigurationsmenue auf: Standard-Bild, Regelliste,
 -- Info-Bereich. Ruft sich nach strukturellen Aenderungen (Regel
 -- hinzufuegen, verschieben, loeschen, auf-/zuklappen) selbst neu auf.
 --
--- Jeder Setter markiert widget.everConfigured - daran erkennt write(),
--- dass es eine echte Konfiguration gibt und nicht bloss den leeren
--- Anfangszustand ueberschreiben wuerde.
+-- Jeder Setter ruft changed() auf, das die Datei sofort schreibt.
 function configure(widget)
     -- Aktive Phase mitnehmen, damit sie in der Liste aktuell ist, und
     -- alle von Regeln benutzten Phasen sichtbar halten.
@@ -532,8 +510,8 @@ function configure(widget)
         function() return widget.fallbackImage or "" end,
         function(v)
             widget.fallbackImage   = v
-            widget.everConfigured  = true
             resetBitmaps(widget)
+            changed(widget)
         end)
 
     for i = 1, #widget.rules do
@@ -579,8 +557,7 @@ function configure(widget)
                 function()
                     if idx > 1 then
                         widget.rules[idx], widget.rules[idx - 1] = widget.rules[idx - 1], widget.rules[idx]
-                        widget.everConfigured = true
-                        pcall(function() model.dirty() end)
+                        changed(widget)
                         form.clear()
                         configure(widget)
                     end
@@ -593,8 +570,7 @@ function configure(widget)
                 function()
                     if idx < #widget.rules then
                         widget.rules[idx], widget.rules[idx + 1] = widget.rules[idx + 1], widget.rules[idx]
-                        widget.everConfigured = true
-                        pcall(function() model.dirty() end)
+                        changed(widget)
                         form.clear()
                         configure(widget)
                     end
@@ -609,8 +585,7 @@ function configure(widget)
                 confirmDialog(
                     function()
                         table.remove(widget.rules, idx)
-                        widget.everConfigured = true
-                        pcall(function() model.dirty() end)
+                        changed(widget)
                         form.clear()
                         configure(widget)
                     end,
@@ -625,8 +600,8 @@ function configure(widget)
                 function() return rule.image or "" end,
                 function(v)
                     rule.image            = v
-                    widget.everConfigured = true
                     resetBitmaps(widget)
+                    changed(widget)
                 end)
 
             -- "Alle Flugphasen" blendet die Flugphasen-Liste ein/aus,
@@ -636,7 +611,7 @@ function configure(widget)
                 function() return rule.allPhases end,
                 function(v)
                     rule.allPhases        = v
-                    widget.everConfigured = true
+                    changed(widget)
                     form.clear()
                     configure(widget)
                 end)
@@ -656,7 +631,7 @@ function configure(widget)
                             else
                                 rule.phasesSet[key] = nil
                             end
-                            widget.everConfigured = true
+                            changed(widget)
                         end)
                 end
             end
@@ -668,7 +643,7 @@ function configure(widget)
                 function(v)
                     rule.activationSwitch = v
                     rule.switchText       = nil
-                    widget.everConfigured = true
+                    changed(widget)
                 end)
         end
     end
@@ -679,8 +654,7 @@ function configure(widget)
             text = tr("addRule"),
             press = function()
                 table.insert(widget.rules, newRule())
-                widget.everConfigured = true
-                pcall(function() model.dirty() end)
+                changed(widget)
                 form.clear()
                 configure(widget)
                 return true
@@ -706,7 +680,7 @@ function configure(widget)
                 end
                 return form.openDialog({
                     title   = tr("helpTitle"),
-                    message = string.format(tr("helpMessage"), BMP_PATH),
+                    message = string.format(tr("helpMessage"), BMP_PATH, DATA_DIR),
                     width   = w,
                     buttons = { { label = tr("ok"), action = function() return true end } },
                     options = TEXT_LEFT,
@@ -718,14 +692,15 @@ function configure(widget)
         local lPath = infoPanel:addLine(tr("imagesUnder"))
         form.addStaticText(lPath, nil, BMP_PATH)
 
-        -- Speicherverbrauch. Ethos gibt jedem Widget nur wenige
-        -- hundert Zeichen. Steht hier ein "!", passt die Konfiguration
-        -- nicht mehr sicher hinein und die zuletzt geschriebenen Werte
-        -- gehen beim Speichern verloren.
-        local chars = storageUsage(widget)
-        local lMem  = infoPanel:addLine(tr("infoStorage"))
-        form.addStaticText(lMem, nil, string.format("%d / %d%s",
-            chars, STORAGE_BUDGET, (chars > STORAGE_BUDGET) and "  !" or ""))
+        -- Dateiname, damit sich die Einstellungen am Rechner finden lassen.
+        local lFile    = infoPanel:addLine(tr("infoFile"))
+        local fileText = widget.id and (widget.id .. ".lua") or tr("fileNone")
+        if widget.fileState == "missing" then
+            fileText = tr("fileMissing") .. " " .. fileText
+        elseif widget.fileState == "failed" then
+            fileText = tr("fileFailed")
+        end
+        form.addStaticText(lFile, nil, fileText)
 
         local l1 = infoPanel:addLine(tr("infoRepo"))
         form.addStaticText(l1, nil, GITHUB_REPO)
@@ -739,27 +714,32 @@ end
 -- ============================================================
 -- Persistenz
 --
--- Der Schluesselname wird von Ethos ignoriert: storage.write haengt
--- Werte in Aufrufreihenfolge an eine Liste, storage.read liest sie in
--- derselben Reihenfolge zurueck. Der "Schluessel" dient hier nur der
--- Lesbarkeit. Daraus folgen drei Regeln, an denen der ganze Abschnitt
--- haengt:
+-- DATEI /scripts/BmpProModelle/<Modell>.lua - die Einstellungen:
 --
--- REGEL 1: write() und read() muessen dieselbe Anzahl Werte in
--- derselben Reihenfolge verarbeiten. Deshalb steht die Regelzahl im
--- ersten Wert.
+--   return {
+--     v = 1,
+--     model = "Actros", path = "actros.bin",   -- erkennt Modellkopien
+--     fallback = "lkw.bmp",
+--     rules = {
+--       { image = "kran.bmp", all = false, phases = { 1, 2 }, switch = "10.24.1" },
+--     },
+--   }
 --
--- REGEL 2: sparsam sein, rund 210 Zeichen fuer alles (Messung siehe
--- Kopf). Felder mit Standardwert am Ende entfallen, ".bmp" wird nicht
--- mitgespeichert.
+--   Liegen im selben Modell mehrere BMP-Pro-Widgets, heissen die
+--   weiteren Dateien <Modell>_2.lua usw. Zu jeder Datei gibt es eine
+--   gleich aufgebaute .bak.lua: Sie wird VOR der eigentlichen Datei
+--   geschrieben, so ist auch nach einem Stromausfall mitten im
+--   Schreiben immer eine der beiden vollstaendig.
 --
--- REGEL 3: nur Text, ein Wert je Regel. Frueher (Format 7) folgten die
--- Schalter als Objekte am Ende. Die kosteten Platz, den keine Anzeige
--- zaehlen konnte, und gingen bei vollem Speicher als erste verloren -
--- die Regel griff dann ohne Bedingung. Jetzt steckt der Schalter in
--- seiner Regel: geht etwas verloren, dann die ganze Regel.
+-- WIDGET-SPEICHER - nur der Verweis, ein einziger Wert:
 --
--- AUFBAU (Format 8):
+--   "9;<dateiname ohne .lua>"
+--
+-- Format 7 und 8 (bis 1.0.2) enthielten die Einstellungen selbst. Sie
+-- werden gelesen und beim ersten wakeup() in eine Datei uebernommen.
+-- Format 8 wird ausserdem geschrieben, solange sich die Datei nicht
+-- anlegen laesst - lieber der knappe Speicher als gar nichts:
+--
 --   Wert 1        "8;<regelzahl>;<fallbackbild>"
 --   Wert 2..N+1   Regel: "<bild>|<flags>|<phasenmaske>|<schalter>"
 --
@@ -767,6 +747,11 @@ end
 --   <flags>     1 = alle Flugphasen, 0 = nur die gewaehlten; fehlt: 1
 --   <schalter>  "<kategorie>.<nummer>[.<optionen>]" (siehe encodeSwitch)
 --   "bild" allein heisst also: alle Phasen, kein Schalter.
+--
+-- storage.* ignoriert den Schluesselnamen, es zaehlt nur die
+-- Reihenfolge: write() und read() muessen gleich viele Werte in
+-- gleicher Reihenfolge verarbeiten. Deshalb steht die Regelzahl in
+-- Wert 1.
 -- ============================================================
 
 -- sanitizeField(s)
@@ -780,8 +765,8 @@ local function sanitizeField(s)
 end
 
 -- encodeImage(name) / decodeImage(str)
--- ".bmp" kostet bei 11 Bildern 44 der rund 210 Zeichen. Gespeichert
--- wird daher:
+-- Nur fuer Format 8: ".bmp" kostet bei 11 Bildern 44 der rund 210
+-- Zeichen. Gespeichert wird daher:
 --   "kran.bmp" -> "kran"       (kein Punkt mehr: Endung war .bmp)
 --   "kran.png" -> "kran.png"   (andere Endungen bleiben stehen)
 --   "a.b.bmp"  -> "a.b.bmp"    (Punkt im Namen: sonst nicht eindeutig)
@@ -845,8 +830,8 @@ end
 -- packBase(widget) -> string
 local function packBase(widget)
     return table.concat({
-        tostring(CFG_VERSION),
-        tostring(math.min(#widget.rules, MAX_RULES)),
+        tostring(FMT_STORAGE),
+        tostring(math.min(#widget.rules, MAX_RULES_STORAGE)),
         encodeImage(widget.fallbackImage),
     }, SEP_REC)
 end
@@ -879,31 +864,20 @@ local function unpackRule(str, version)
     local p     = splitString(str or "", SEP_FLD)
     local flags = math.floor(tonumber(p[2]) or 1)
     local r = {
-        image            = (version == 7) and (p[1] or "") or decodeImage(p[1]),
+        image            = (version == FMT_STORAGE_OLD) and (p[1] or "") or decodeImage(p[1]),
         allPhases        = ((flags & 1) == 1),
         phasesSet        = parsePhasesMask(p[3] or ""),
         expanded         = false,
         activationSwitch = nil,
         switchText       = nil,
     }
-    if version == 7 then
+    if version == FMT_STORAGE_OLD then
         r.hasSwitch = ((flags & 2) == 2)   -- nur waehrend read()
     elseif (p[4] or "") ~= "" then
         r.activationSwitch = decodeSwitch(p[4])
         if r.activationSwitch == nil then r.switchText = p[4] end
     end
     return r
-end
-
--- storageUsage(widget) -> Zeichen
--- Rechnet nach, wie viele Zeichen write() erzeugen wuerde. Seit es nur
--- noch Text gibt, ist das der ganze Verbrauch.
-function storageUsage(widget)
-    local chars = #packBase(widget)
-    for i = 1, math.min(#widget.rules, MAX_RULES) do
-        chars = chars + #packRule(widget.rules[i])
-    end
-    return chars
 end
 
 -- safeWrite(label, value)
@@ -914,10 +888,205 @@ local function safeWrite(label, value)
     pcall(function() storage.write(label, value) end)
 end
 
+-- ------------------------------------------------------------
+-- Datei mit den Einstellungen
+-- ------------------------------------------------------------
+
+local function fileExists(path)
+    local ok, f = pcall(io.open, path, "r")
+    if ok and f then f:close(); return true end
+    return false
+end
+
+-- loadTable(path)
+-- Liest eine Datei "return {...}", ohne ihr Zugriff auf Funktionen zu
+-- geben. Fehlt sie oder ist sie beschaedigt, kommt nil zurueck.
+local function loadTable(path)
+    local ok, chunk = pcall(loadfile, path, "t", {})
+    if not ok or type(chunk) ~= "function" then
+        ok, chunk = pcall(loadfile, path)   -- falls Ethos nur den Pfad annimmt
+    end
+    if not ok or type(chunk) ~= "function" then return nil end
+    local ok2, t = pcall(chunk)
+    if ok2 and type(t) == "table" then return t end
+    return nil
+end
+
+local function writeFile(path, text)
+    local okO, f = pcall(io.open, path, "w")
+    if not okO or not f then
+        -- Ordner fehlt (z.B. nur main.lua kopiert): anlegen, nochmal
+        pcall(function() os.mkdir(DATA_DIR:sub(1, -2)) end)
+        okO, f = pcall(io.open, path, "w")
+        if not okO or not f then return false end
+    end
+    -- Als Fehler zaehlt nur eine gemeldete Ursache: Was write() im
+    -- Erfolgsfall liefert, ist fuer Ethos nicht dokumentiert.
+    local okW, _, err = pcall(function() return f:write(text) end)
+    pcall(function() f:close() end)
+    return okW and err == nil
+end
+
+-- modelIdent() -> Name, Modelldatei
+-- Die Modelldatei wird mitgespeichert, weil zwei Modelle gleich heissen
+-- koennen. Ein Laufwerk oder Ordner vor "models/" wird weggelassen.
+local function modelIdent()
+    local okN, name = pcall(function() return model.name() end)
+    local okP, path = pcall(function() return model.path() end)
+    name = (okN and type(name) == "string") and name or ""
+    path = (okP and type(path) == "string") and path or ""
+    return name, (path:gsub("^.*models/", ""))
+end
+
+-- safeName(text)
+-- Modellname als Dateiname: nur Buchstaben, Ziffern, "-" und "_"
+local UMLAUTS = { ["ä"] = "ae", ["ö"] = "oe", ["ü"] = "ue", ["Ä"] = "Ae", ["Ö"] = "Oe", ["Ü"] = "Ue", ["ß"] = "ss" }
+
+local function safeName(text)
+    for from, to in pairs(UMLAUTS) do text = text:gsub(from, to) end
+    text = text:gsub("[^%w%-]+", "_"):sub(1, 30):gsub("^_+", ""):gsub("_+$", "")
+    return text ~= "" and text or "Modell"
+end
+
+-- newId() -> freier Dateiname, nil wenn alle belegt sind
+local function newId()
+    local base = safeName((modelIdent()))
+    for n = 1, 99 do
+        local id = (n == 1) and base or (base .. "_" .. n)
+        if not fileExists(DATA_DIR .. id .. ".lua") and not fileExists(DATA_DIR .. id .. ".bak.lua") then
+            return id
+        end
+    end
+    return nil
+end
+
+-- fileText(widget, name, path) -> Inhalt der Datei
+local function fileText(widget, name, path)
+    local out = {
+        "-- BMP Pro: Einstellungen, wird vom Widget geschrieben",
+        "return {",
+        string.format("  v = %d,", FILE_VERSION),
+        string.format("  model = %q,", name),
+        string.format("  path = %q,", path),
+        string.format("  fallback = %q,", widget.fallbackImage or ""),
+        "  rules = {",
+    }
+    for i = 1, math.min(#widget.rules, MAX_RULES) do
+        local r = widget.rules[i]
+        local phases = {}
+        for k, v in pairs(r.phasesSet or {}) do
+            if v == true then phases[#phases + 1] = math.floor(k) end
+        end
+        table.sort(phases)
+        out[#out + 1] = string.format("    { image = %q, all = %s, phases = { %s }, switch = %q },",
+            r.image or "", tostring(r.allPhases == true), table.concat(phases, ", "), ruleSwitchText(r))
+    end
+    out[#out + 1] = "  },"
+    out[#out + 1] = "}"
+    return table.concat(out, "\n") .. "\n"
+end
+
+-- saveFile(widget) -> true, wenn die Datei steht
+-- Legt beim ersten Mal einen Dateinamen fest. Eine fehlende oder
+-- unlesbare Datei wird nicht ueberschrieben, sondern durch eine neue
+-- ersetzt.
+local function saveFile(widget)
+    local id = widget.id
+    if id == nil or widget.fileState == "missing" then id = newId() end
+    local name, path = modelIdent()
+    local ok = false
+    if id ~= nil then
+        local text = fileText(widget, name, path)
+        ok = writeFile(DATA_DIR .. id .. ".bak.lua", text) and writeFile(DATA_DIR .. id .. ".lua", text)
+    end
+    if ok then
+        widget.id, widget.fileModel, widget.filePath = id, name, path
+        widget.fileState = nil
+    else
+        widget.fileState = "failed"
+    end
+    return ok
+end
+
+-- loadFile(widget)
+-- Liest die Datei zu widget.id. Jeder Wert wird geprueft, denn die Datei
+-- kann am Rechner bearbeitet worden sein.
+local function loadFile(widget)
+    local function str(v) return type(v) == "string" and v or "" end
+
+    local d = loadTable(DATA_DIR .. widget.id .. ".lua") or loadTable(DATA_DIR .. widget.id .. ".bak.lua")
+    if d == nil then
+        widget.fileState = "missing"
+        return
+    end
+    widget.fileModel     = str(d.model)
+    widget.filePath      = str(d.path)
+    widget.fallbackImage = str(d.fallback)
+    for _, e in ipairs(type(d.rules) == "table" and d.rules or {}) do
+        if type(e) == "table" and #widget.rules < MAX_RULES then
+            local r = newRule()
+            r.image     = str(e.image)
+            r.allPhases = e.all ~= false
+            for _, idx in ipairs(type(e.phases) == "table" and e.phases or {}) do
+                if math.type(idx) == "integer" then r.phasesSet[idx] = true end
+            end
+            local sw = str(e.switch)
+            if sw ~= "" then
+                r.activationSwitch = decodeSwitch(sw)
+                if r.activationSwitch == nil then r.switchText = sw end
+            end
+            widget.rules[#widget.rules + 1] = r
+        end
+    end
+end
+
+-- changed(widget)
+-- Nach jeder Aenderung in der Konfiguration: Datei schreiben. Das Modell
+-- muss nur gesichert werden, wenn sich der Verweis geaendert hat - oder
+-- wenn die Einstellungen mangels Datei doch in den Widget-Speicher
+-- muessen.
+function changed(widget)
+    widget.everConfigured = true
+    local before = widget.id
+    if not saveFile(widget) or widget.id ~= before then
+        pcall(function() model.dirty() end)
+    end
+end
+
+-- checkDataFile(widget)
+-- Laeuft einmal, beim ersten wakeup() nach read():
+--   - Einstellungen aus Format 7 oder 8 in eine Datei uebernehmen
+--   - Modellkopie erkennen: Der Verweis wird mitkopiert, die Datei
+--     gehoert aber dem Original. Die Kopie bekommt eine eigene, sonst
+--     wuerden Aenderungen in beiden Modellen wirken.
+-- Nicht schon in read(): Ethos liefert waehrend des Modellwechsels unter
+-- Umstaenden noch das vorige Modell (#3903, dort fuer create()).
+local function checkDataFile(widget)
+    if widget.id == nil then
+        if #widget.rules == 0 and widget.fallbackImage == "" then return end
+    else
+        if widget.fileState == "missing" then return end
+        local name, path = modelIdent()
+        local function differs(a, b) return a ~= "" and b ~= "" and a ~= b end
+        if not differs(widget.fileModel, name) and not differs(widget.filePath, path) then return end
+    end
+
+    local before = widget.id
+    widget.id = nil
+    if saveFile(widget) then
+        pcall(function() model.dirty() end)
+    else
+        -- Verweis behalten bzw. Format 8 stehen lassen: Es ist nichts
+        -- geaendert worden, also geht auch nichts verloren.
+        widget.id = before
+        if before ~= nil then widget.fileState = nil end
+    end
+end
+
 -- read(widget)
 -- Liest genau so viele Werte, wie write() geschrieben hat: erst die
--- Basis, daraus Format und Regelzahl, dann die Regeln. Format 7 wird
--- weiter gelesen und beim naechsten Speichern als Format 8 geschrieben.
+-- Basis, daraus das Format. Format 9 verweist auf die Datei, bei 7 und 8
+-- folgen die Regeln.
 local function read(widget)
     local function rd(label)
         local ok, v = pcall(function() return storage.read(label) end)
@@ -933,17 +1102,22 @@ local function read(widget)
     widget.rules         = {}
     widget.fmList        = {}
     widget.fallbackImage = ""
+    widget.id            = nil
+    widget.fileState     = nil
 
     -- ---- Wert 1: Basis
     local parts   = splitString(rdStr("cfg"), SEP_REC)
     local version = tonumber(parts[1]) or 0
     local count   = 0
-    if version == CFG_VERSION or version == 7 then
+    if version == FMT_FILE and (parts[2] or "") ~= "" then
+        widget.id = parts[2]
+        loadFile(widget)
+    elseif version == FMT_STORAGE or version == FMT_STORAGE_OLD then
         count                = tonumber(parts[2]) or 0
-        widget.fallbackImage = (version == 7) and (parts[3] or "") or decodeImage(parts[3])
+        widget.fallbackImage = (version == FMT_STORAGE_OLD) and (parts[3] or "") or decodeImage(parts[3])
     end
     if count < 0 then count = 0 end
-    if count > MAX_RULES then count = MAX_RULES end
+    if count > MAX_RULES_STORAGE then count = MAX_RULES_STORAGE end
 
     -- ---- Werte 2..N+1: die Regeln
     for i = 1, count do
@@ -958,7 +1132,7 @@ local function read(widget)
     -- ---- nur Format 7: danach ein Schalterobjekt je Regel, die einen
     -- hat. Wurde oben abgebrochen, sind auch die Schalterwerte nicht
     -- mehr verlaesslich - dann werden sie gar nicht erst gelesen.
-    if version == 7 and #widget.rules == count then
+    if version == FMT_STORAGE_OLD and #widget.rules == count then
         for i = 1, #widget.rules do
             local r = widget.rules[i]
             if r.hasSwitch then
@@ -984,12 +1158,13 @@ local function read(widget)
     widget.activeRuleIndex = nil
     widget.activeFm        = 0
     widget.loaded          = true
+    widget.checkFile       = true
     return true
 end
 
 -- write(widget)
--- Schreibt genau die Werte, die es wirklich gibt - in der Reihenfolge,
--- in der read() sie erwartet.
+-- Schreibt den Verweis auf die Datei. Ohne Datei (noch nicht angelegt
+-- oder nicht schreibbar) die Einstellungen selbst als Format 8.
 local function write(widget)
     -- Ethos ruft write() auch ohne vorheriges read() auf (z.B. direkt
     -- nach dem Anlegen des Widgets). Dann darf eine bestehende
@@ -1008,8 +1183,13 @@ local function write(widget)
     -- kurz nachzeichnen, statt staendig im Takt.
     requestRefresh(widget)
 
+    if widget.id ~= nil and widget.fileState ~= "failed" then
+        safeWrite("cfg", FMT_FILE .. SEP_REC .. widget.id)
+        return true
+    end
+
     safeWrite("cfg", packBase(widget))
-    for i = 1, math.min(#widget.rules, MAX_RULES) do
+    for i = 1, math.min(#widget.rules, MAX_RULES_STORAGE) do
         safeWrite("r" .. i, packRule(widget.rules[i]))
     end
 
@@ -1056,6 +1236,11 @@ end
 -- Prüft regelmäßig Flugphase + Schalterbedingungen und ermittelt
 -- die aktuell greifende Regel
 local function wakeup(widget)
+    if widget.checkFile then
+        widget.checkFile = false
+        checkDataFile(widget)
+    end
+
     local fmIdx, fmName = getActiveFm(widget)
     widget.activeFm = fmIdx
     rememberFm(widget, fmIdx, fmName)
@@ -1145,7 +1330,11 @@ local function paint(widget)
         -- Konfig" auf, und von innen ist nicht zu erkennen, welche der
         -- beiden Groessen die echte ist. Auf dem Display selbst schon.
         local _, th = lcd.getTextSize("A")
-        lcd.drawText(w / 2, h / 2 - th, label .. tr("noBitmap"), CENTERED)
+        local line     = label .. tr("noBitmap")
+        if widget.fileState == "missing" then
+            line = tr("fileMissing") .. " " .. widget.id .. ".lua"
+        end
+        lcd.drawText(w / 2, h / 2 - th, line, CENTERED)
         lcd.drawText(w / 2, h / 2, string.format("%d x %d px", w, h), CENTERED)
     end
 end
