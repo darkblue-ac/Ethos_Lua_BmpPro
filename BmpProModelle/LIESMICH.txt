@@ -1,4 +1,0 @@
-Hier speichert das Widget BMP Pro seine Einstellungen: eine Datei pro Widget, benannt <Modell>.lua.
-Der Ordner liegt neben /scripts/BmpPro, damit ein Update des Widgets die Daten nicht anfasst.
-Kopiert man ein Modell, legt das Widget automatisch eine neue Datei an.
-Dateien mit .bak.lua sind die Sicherheitskopie dazu.
