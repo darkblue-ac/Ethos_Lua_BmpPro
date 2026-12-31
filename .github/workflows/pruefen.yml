@@ -1,0 +1,106 @@
+# Prüfen, automatisch mergen, ZIP für die Funke bereitstellen.
+# Gleicher Ablauf wie in Ethos_Lua_LiveLabels (dort pruefen.yml).
+#
+#   Pull Request   Test läuft; ist er grün, wird per Squash nach main
+#                  gemergt, der Branch gelöscht und das ZIP veröffentlicht.
+#                  Anhalten: PR als Entwurf lassen oder Label „nicht-mergen“.
+#   Push auf main  (von Hand gemergt) Test und ZIP. Ein Merge durch diesen
+#                  Workflow löst keinen weiteren Lauf aus, deshalb steckt
+#                  alles in einem Job.
+#   Von Hand       Actions → Prüfen → Run workflow: auf main Test und ZIP,
+#                  auf einem anderen Branch nur der Test.
+#
+# ZIP: Release v<SCRIPT_VERSION aus main.lua>, Datei BmpPro.zip, aufgebaut wie
+# auf der SD-Karte. Bleibt die Version gleich, obwohl sich das Widget geändert
+# hat, wird das ZIP ersetzt.
+name: Prüfen
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+
+# Nicht abbrechen: sonst könnte ein Lauf zwischen Merge und ZIP enden
+concurrency:
+  group: pruefen-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  pruefen:
+    # Entwürfe starten keinen Runner und kosten keine Minute
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install lupa
+      - name: main.lua ist gültiges Lua
+        run: |
+          python3 - <<'PY'
+          from lupa.lua54 import LuaRuntime
+          LuaRuntime().compile(open('main.lua', encoding='utf-8').read())
+          PY
+      - name: Test
+        if: hashFiles('test/bmppro_test.py') != ''
+        run: python3 test/bmppro_test.py
+
+      # --match-head-commit: Kam während der Prüfung ein neuer Push,
+      # merged erst dessen Lauf
+      - name: Pull Request mergen (Squash)
+        id: merge
+        if: >-
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.base.ref == 'main' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          !contains(github.event.pull_request.labels.*.name, 'nicht-mergen')
+        env:
+          NR: ${{ github.event.pull_request.number }}
+          KOPF: ${{ github.event.pull_request.head.sha }}
+        run: |
+          gh pr merge "$NR" --repo "$GITHUB_REPOSITORY" --squash \
+            --match-head-commit "$KOPF"
+      - name: Branch löschen
+        if: steps.merge.outcome == 'success'
+        env:
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+        run: gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$BRANCH" || true
+
+      - name: ZIP für die Funke veröffentlichen
+        if: steps.merge.outcome == 'success' || github.ref == 'refs/heads/main'
+        run: |
+          git fetch -q --tags origin main
+          git checkout -q --detach origin/main
+          commit=$(git rev-parse HEAD)
+          version=$(sed -n 's/^local SCRIPT_VERSION = "\([^"]*\)".*/\1/p' main.lua)
+          [ -n "$version" ] || { echo "::error::SCRIPT_VERSION in main.lua nicht gefunden"; exit 1; }
+          tag="v$version"
+          # Nur eingecheckte Dateien, Aufbau wie auf der SD-Karte: scripts/…
+          sd=$(mktemp -d)
+          mkdir -p "$sd/scripts/BmpPro"
+          git archive HEAD main.lua bitmaps | tar -x -C "$sd/scripts/BmpPro"
+          if [ -d BmpProModelle ]; then git archive HEAD BmpProModelle | tar -x -C "$sd/scripts"; fi
+          find "$sd" -name .DS_Store -delete
+          (cd "$sd" && zip -qr "$GITHUB_WORKSPACE/BmpPro.zip" scripts)
+
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" BmpPro.zip --target "$commit" --title "BMP Pro $version" --notes \
+          "**Deutsch:** \`BmpPro.zip\` herunterladen und auf die SD-Karte der Funke entpacken, dann neu starten. Eigene Bilder gehören nach \`/bitmaps/BmpPro/\`.
+
+          **English:** Download \`BmpPro.zip\`, unzip it to the SD card of the radio and restart. Your own images go to \`/bitmaps/BmpPro/\`."
+          elif ! git diff --quiet "$tag" HEAD -- main.lua bitmaps BmpProModelle; then
+            gh release upload "$tag" BmpPro.zip --clobber
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/$tag" -f sha="$commit" -F force=true >/dev/null
+            echo "::notice::ZIP in $tag ersetzt (Version unverändert)"
+          else
+            echo "::notice::Widget unverändert, ZIP in $tag ist aktuell"
+          fi
